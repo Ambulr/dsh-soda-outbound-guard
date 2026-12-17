@@ -6,7 +6,7 @@
  * 没暴露给别的插件；想让发送层拦，只能在那个 sendMarkdown 外面包一层。
  *
  * 改动（只这一处 + 一行 import）：
- *   - 在 bootstrap.js 顶部 import guardOutgoing（来自 dsh-soda-outbound-guard/guard.js）
+ *   - 在 bootstrap.js 顶部 import guardOutgoing（来自 @local/dsh-outbound-guard/guard.js）
  *   - 把 sender.sendMarkdown 的箭头函数换成：先 guardOutgoing(content)；
  *       enforce 命中 → 整条不发；否则照原样 sendResolvedMarkdown。
  *
@@ -19,7 +19,7 @@
  *
  * 注意：这个补丁只覆盖 sender.sendMarkdown（模型回复 / 工具结果 / 交付物文字）。
  * qqbot 的流式输出走 sender.openStream，硬闸要在整段发送前判 —— 所以 qqbot 配置里
- * streaming 必须为 false。命令回执走 bot.sendMarkdown，是固定模板，不在闸内。
+ * streaming 必须为 false（见 补丁台账.md）。命令回执走 bot.sendMarkdown，是固定模板，不在闸内。
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -31,13 +31,49 @@ export const TARGET = path.join(PROFILE_DIR, 'node_modules', '@tencent-connect',
 export const BACKUP = `${TARGET}.bak-outbound-guard`
 const IMPORT_ANCHOR = "import { QQBot } from '@tencent-connect/qqbot-nodejs';"
 const IMPORT_LINE = "import { guardOutgoing } from 'dsh-soda-outbound-guard/guard.js'; /* dsh-outbound-guard */"
-const SEND_ANCHOR =
-  '        sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),'
+const SEND_ANCHOR = [
+  '        sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),',
+  '        openStream: (target) => bot.openStream({',
+  '            target: {',
+  '                scope: target.scope,',
+  '                targetId: target.targetId,',
+  '                msgId: target.msgId,',
+  '            },',
+  '        }),',
+].join('\n')
 const SEND_PATCHED = [
   '        /* dsh-outbound-guard */ sendMarkdown: (target, content, opts) => {',
   "            const g = guardOutgoing(content, { channel: 'qq' });",
   '            if (g.blocked) return Promise.resolve();',
   '            return sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), g.text, opts);',
+  '        },',
+  '        /* dsh-outbound-guard-stream */ openStream: (target) => {',
+  '            const stream = bot.openStream({',
+  '                target: {',
+  '                    scope: target.scope,',
+  '                    targetId: target.targetId,',
+  '                    msgId: target.msgId,',
+  '                },',
+  '            });',
+  '            try {',
+  '                const originalUpdate = stream && typeof stream.update === "function" ? stream.update.bind(stream) : null;',
+  '                if (originalUpdate) {',
+  '                    stream.update = (text) => {',
+  '                        const g = guardOutgoing(typeof text === "string" ? text : "", { channel: "qq" });',
+  '                        if (g.blocked) return Promise.resolve();',
+  '                        return originalUpdate(g.text);',
+  '                    };',
+  '                }',
+  '            } catch {}',
+  '            return stream;',
+  '        },',
+].join('\n')
+const MEDIA_ANCHOR = '        sendFile: (target, source, opts) => bot.sendFile(resolveReplyTarget(target, replyLimiter, false), source, opts),'
+const MEDIA_PATCHED = [
+  '        /* dsh-outbound-guard-media */ sendFile: (target, source, opts) => {',
+  '            const text = opts && typeof opts.content === "string" ? opts.content : (source && typeof source.content === "string" ? source.content : null);',
+  '            if (text !== null && guardOutgoing(text, { channel: "qq" }).blocked) return Promise.resolve();',
+  '            return bot.sendFile(resolveReplyTarget(target, replyLimiter, false), source, opts);',
   '        },',
 ].join('\n')
 
@@ -49,6 +85,8 @@ function isPatched(text) {
   return text.includes(IMPORT_LINE)
     && text.includes("const g = guardOutgoing(content, { channel: 'qq' });")
     && text.includes('if (g.blocked) return Promise.resolve();')
+    && text.includes('/* dsh-outbound-guard-stream */')
+    && text.includes('/* dsh-outbound-guard-media */')
 }
 
 /** 对一段源码做变换；已是补丁版返回 null（幂等） */
@@ -57,8 +95,10 @@ export function applyTransform(text) {
   if (text.includes(MARK)) throw new Error('检测到半截补丁（有 MARK 但 wrapper/import 不完整），请人工检查后再打')
   if (!text.includes(IMPORT_ANCHOR)) throw new Error('找不到 import 锚点（qqbot 版本变了？）')
   if (!text.includes(SEND_ANCHOR)) throw new Error('找不到 sendMarkdown 锚点（qqbot 版本变了？）')
+  if (!text.includes(MEDIA_ANCHOR)) throw new Error('找不到 mediaSender.sendFile 锚点（qqbot 版本变了？）')
   let out = text.replace(IMPORT_ANCHOR, `${IMPORT_LINE}\n${IMPORT_ANCHOR}`)
   out = out.replace(SEND_ANCHOR, SEND_PATCHED)
+  out = out.replace(MEDIA_ANCHOR, MEDIA_PATCHED)
   return out
 }
 

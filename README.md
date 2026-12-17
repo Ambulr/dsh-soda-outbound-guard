@@ -36,7 +36,7 @@ node node_modules/dsh-soda-outbound-guard/patch-qqbot-outbound.mjs --revert  # r
 
 - The patch pre-pends an import and wraps `sender.sendMarkdown` with `guardOutgoing(text, { channel: 'qq' })`.
 - A backup is written next to the target file (`…/bootstrap.js.bak-outbound-guard`).
-- Only the `sendMarkdown` path is covered. The QQ bot must have `streaming: false` (otherwise streaming goes through `openStream` and bypasses this guard). Media sends and fixed command receipts are not guarded.
+- Coverage: `sender.sendMarkdown`, streaming updates through `sender.openStream` (each `update(text)` is checked before it is sent), and the text `content` argument of `sender.sendFile` when present. Pure binary media payloads and fixed command receipts are not text-filtered.
 - Other senders (your own scripts, other channels) can simply `import { guardOutgoing } from 'dsh-soda-outbound-guard/guard.js'` before sending.
 - Restart DSH after applying the patch.
 

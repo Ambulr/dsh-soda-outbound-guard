@@ -36,7 +36,7 @@ node node_modules/dsh-soda-outbound-guard/patch-qqbot-outbound.mjs --revert  # �
 
 - 补丁会加一行 import，并把 `sender.sendMarkdown` 包一层 `guardOutgoing(text, { channel: 'qq' })`。
 - 目标文件旁边会留备份（`…/bootstrap.js.bak-outbound-guard`）。
-- 只覆盖 `sendMarkdown`。QQ 机器人配置里 `streaming` 必须为 `false`（否则流式走 `openStream`，不经过硬闸）。媒体发送与固定模板命令回执不在闸内。
+- 覆盖：`sender.sendMarkdown`；流式 `sender.openStream`（每次 `update(text)` 发送前过闸）；`sender.sendFile` 带文字 `content` 时也过闸。纯二进制媒体负载与固定模板命令回执不做文本过滤。
 - 别的发送路径（自己的脚本等）在发送前 `import { guardOutgoing } from 'dsh-soda-outbound-guard/guard.js'` 就能复用同一套规则。
 - 打完补丁重启 DSH。
 
