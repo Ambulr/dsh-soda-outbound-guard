@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Outbound Guard",
+    "description": "Last-line outbound text guard for banned phrases (zero-width and split writing tolerant) covering markdown replies, streaming updates and file text content; shadow or enforce."
+  }
+}

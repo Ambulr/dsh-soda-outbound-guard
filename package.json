@@ -1,11 +1,12 @@
 {
   "name": "dsh-soda-outbound-guard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Outbound text guard for DeepSeek Harness: optional last-line block for banned phrases at the send layer (shadow or enforce), with a patch for the QQ bot sender.",
   "exports": {
     ".": "./index.js",
-    "./guard.js": "./guard.js"
+    "./guard.js": "./guard.js",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
@@ -14,7 +15,8 @@
     "patch-qqbot-outbound.mjs",
     "README.md",
     "README.zh.md",
-    "LICENSE"
+    "LICENSE",
+    "locale/*.json"
   ],
   "keywords": [
     "deepseek-harness",
