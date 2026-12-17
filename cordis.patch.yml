@@ -1,0 +1,6 @@
+# Outbound guard host bundle (declaration shell; the actual sender patch is patch-qqbot-outbound.mjs).
+- insert:
+    - id: outbound-guard
+      name: 'dsh-soda-outbound-guard'
+      config:
+        enabled: true

@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+/**
+ * patch-qqbot-outbound.mjs — 把出站硬闸挂到 qqbot 的发送层（2026-12-17）
+ *
+ * 为什么是补丁：qqbot 的 sender 是 lib/gateway/bootstrap.js 里的闭包，
+ * 没暴露给别的插件；想让发送层拦，只能在那个 sendMarkdown 外面包一层。
+ *
+ * 改动（只这一处 + 一行 import）：
+ *   - 在 bootstrap.js 顶部 import guardOutgoing（来自 dsh-soda-outbound-guard/guard.js）
+ *   - 把 sender.sendMarkdown 的箭头函数换成：先 guardOutgoing(content)；
+ *       enforce 命中 → 整条不发；否则照原样 sendResolvedMarkdown。
+ *
+ * 幂等：已打过就跳过；找不到锚点就停手不写；首次打之前存 .bak-outbound-guard。
+ * 用法：
+ *   node patch-qqbot-outbound.mjs             # 打补丁（幂等）
+ *   node patch-qqbot-outbound.mjs --check     # 0 = 已打，1 = 没打/锚点不在
+ *   node patch-qqbot-outbound.mjs --revert    # 从 .bak-outbound-guard 还原
+ *   node patch-qqbot-outbound.mjs --replay <源文件> <输出文件>  # 重放（给 patch-audit 用，不动线上）
+ *
+ * 注意：这个补丁只覆盖 sender.sendMarkdown（模型回复 / 工具结果 / 交付物文字）。
+ * qqbot 的流式输出走 sender.openStream，硬闸要在整段发送前判 —— 所以 qqbot 配置里
+ * streaming 必须为 false。命令回执走 bot.sendMarkdown，是固定模板，不在闸内。
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+
+const PROFILE_DIR = process.env.DSH_PROFILE_DIR || path.join(process.env.USERPROFILE || os.homedir(), '.dsh', 'profiles', 'desktop')
+export const TARGET = path.join(PROFILE_DIR, 'node_modules', '@tencent-connect', 'dsh-qqbot', 'lib', 'gateway', 'bootstrap.js')
+export const BACKUP = `${TARGET}.bak-outbound-guard`
+const IMPORT_ANCHOR = "import { QQBot } from '@tencent-connect/qqbot-nodejs';"
+const IMPORT_LINE = "import { guardOutgoing } from 'dsh-soda-outbound-guard/guard.js'; /* dsh-outbound-guard */"
+const SEND_ANCHOR =
+  '        sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),'
+const SEND_PATCHED = [
+  '        /* dsh-outbound-guard */ sendMarkdown: (target, content, opts) => {',
+  "            const g = guardOutgoing(content, { channel: 'qq' });",
+  '            if (g.blocked) return Promise.resolve();',
+  '            return sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), g.text, opts);',
+  '        },',
+].join('\n')
+
+const MARK = '/* dsh-outbound-guard */'
+
+function isPatched(text) {
+  // 2026-12-17 加固：光有 MARK（import 行）+ guardOutgoing 字样不够 ——
+  // wrapper 丢了也会被当成已打。分别核对 import 行和 sendMarkdown 包装体。
+  return text.includes(IMPORT_LINE)
+    && text.includes("const g = guardOutgoing(content, { channel: 'qq' });")
+    && text.includes('if (g.blocked) return Promise.resolve();')
+}
+
+/** 对一段源码做变换；已是补丁版返回 null（幂等） */
+export function applyTransform(text) {
+  if (isPatched(text)) return null
+  if (text.includes(MARK)) throw new Error('检测到半截补丁（有 MARK 但 wrapper/import 不完整），请人工检查后再打')
+  if (!text.includes(IMPORT_ANCHOR)) throw new Error('找不到 import 锚点（qqbot 版本变了？）')
+  if (!text.includes(SEND_ANCHOR)) throw new Error('找不到 sendMarkdown 锚点（qqbot 版本变了？）')
+  let out = text.replace(IMPORT_ANCHOR, `${IMPORT_LINE}\n${IMPORT_ANCHOR}`)
+  out = out.replace(SEND_ANCHOR, SEND_PATCHED)
+  return out
+}
+
+const args = process.argv.slice(2)
+
+if (args[0] === '--replay') {
+  const [src, dst] = args.slice(1)
+  if (!src || !dst) {
+    console.error('用法：--replay <源文件> <输出文件>')
+    process.exit(2)
+  }
+  const text = fs.readFileSync(src, 'utf8')
+  const out = applyTransform(text)
+  if (out === null) {
+    console.error('源文件已经是补丁版，没法重放')
+    process.exit(1)
+  }
+  fs.writeFileSync(dst, out, 'utf8')
+  console.log(`replayed → ${dst}`)
+  process.exit(0)
+}
+
+if (!fs.existsSync(TARGET)) {
+  console.error(`找不到目标文件：${TARGET}`)
+  process.exit(1)
+}
+const live = fs.readFileSync(TARGET, 'utf8')
+
+if (args[0] === '--check') {
+  if (isPatched(live)) {
+    console.log('✅ qqbot 出站硬闸补丁已打')
+    process.exit(0)
+  }
+  console.log('❌ qqbot 出站硬闸补丁没打（或已被升级冲掉）')
+  process.exit(1)
+}
+
+if (args[0] === '--revert') {
+  if (!fs.existsSync(BACKUP)) {
+    console.error(`找不到备份：${BACKUP}`)
+    process.exit(1)
+  }
+  fs.copyFileSync(BACKUP, TARGET)
+  console.log('已从 .bak-outbound-guard 还原')
+  process.exit(0)
+}
+
+// 默认：打补丁
+try {
+  const out = applyTransform(live)
+  if (out === null) {
+    console.log('已经打过（幂等跳过）')
+    process.exit(0)
+  }
+  // 2026-12-17 修：每次补丁前都刷新备份为「当前未补丁原文」；旧备份留一份 .old-<ts>
+  if (fs.existsSync(BACKUP)) {
+    try {
+      if (fs.readFileSync(BACKUP, 'utf8') !== live) fs.copyFileSync(BACKUP, `${BACKUP}.old-${Date.now()}`)
+    } catch {}
+  }
+  fs.copyFileSync(TARGET, BACKUP)
+  fs.writeFileSync(TARGET, out, 'utf8')
+  const chk = spawnSync(process.execPath, ['--check', TARGET], { encoding: 'utf8' })
+  if (chk.status !== 0) {
+    // 用本次读到的 live 回滚（不是历史备份）
+    fs.writeFileSync(TARGET, live, 'utf8')
+    console.error('打了补丁但语法检查不过，已还原：')
+    console.error((chk.stderr || '').slice(0, 500))
+    process.exit(1)
+  }
+  console.log('✅ 已给 qqbot sender.sendMarkdown 包上 guardOutgoing')
+  console.log(`   备份：${BACKUP}`)
+  console.log('   ⚠️ 重启/重载 qqbot 后生效；qqbot 升级会冲掉（patch-audit 会报）')
+} catch (e) {
+  console.error(`❌ ${e.message}`)
+  console.error('   未改动任何文件')
+  process.exit(1)
+}
