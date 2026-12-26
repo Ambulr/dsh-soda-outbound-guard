@@ -71,6 +71,16 @@ node test.mjs
 - [dsh-soda-price-radar](https://github.com/Ambulr/dsh-soda-price-radar) — multi-platform price comparison
 - [dsh-soda-authoring](https://github.com/Ambulr/dsh-soda-authoring) — plugin / skill authoring guide
 
+## Since 1.2.0: multi-bubble replies (bubbles.js)
+
+QQ caps passive replies at 4 per inbound private message. `planBubbles(text, budget)` is pure: it splits an assistant reply into messages on blank-line paragraph boundaries, but leaves short texts (< 80 chars), code fences, GFM tables, single paragraphs and tool error notices alone. When there are more paragraphs than the budget, it merges the shortest adjacent pair until they fit, preserving order; at most 4 bubbles.
+
+The patched qqbot `sender.sendMarkdown` runs the whole text through the guard first, then computes the remaining quota with `replyLimiter.checkLimit(msgId).remaining`: `allowance = min(4, remaining - 1)` (one reply is reserved for later messages), and only splits when `allowance >= 2`. Each bubble is sent with the same `msg_id`, records one use in ReplyLimiter, and waits 650 ms after the previous one. Messages with a keyboard are never split. The local limit stays at 4 because that is the platform cap (a 5th reply on the same msg_id is rejected with HTTP 400); removing the local check would only add a guaranteed failing request. Tests: `node test-bubbles.mjs`.
+
+### Since 1.3.0: drop tool-failure notices
+
+The auto-generated qqbot notice starting with 「❌ 工具 … 执行失败」 (qqbot `tool-presenter.js`, error branch) also consumes one of the four passive-reply slots on a private message while adding no value to the chat. `isToolFailureNotice(text)` matches only that fixed prefix (after `trimStart`: ❌ 工具 `<name>` 执行失败 followed by a newline or end of text). The patch checks it after the guard and before splitting, returns immediately, sends no QQ API request and does not record a ReplyLimiter use. The real error stays in the session log and on the desktop. Normal chat mentioning tool failures is not dropped.
+
 ## License
 
 MIT

@@ -5,10 +5,18 @@
  * 为什么是补丁：qqbot 的 sender 是 lib/gateway/bootstrap.js 里的闭包，
  * 没暴露给别的插件；想让发送层拦，只能在那个 sendMarkdown 外面包一层。
  *
- * 改动（只这一处 + 一行 import）：
- *   - 在 bootstrap.js 顶部 import guardOutgoing（来自 @local/dsh-outbound-guard/guard.js）
+ * 改动：
+ *   - 在 bootstrap.js 顶部 import guardOutgoing（来自 dsh-soda-outbound-guard/guard.js）
+ *     + planBubbles（来自 bubbles.js，2026-12-26 分条回复）
  *   - 把 sender.sendMarkdown 的箭头函数换成：先 guardOutgoing(content)；
- *       enforce 命中 → 整条不发；否则照原样 sendResolvedMarkdown。
+ *       enforce 命中 → 整条不发；工具执行失败提示（❌ 工具 `…` 执行失败）直接拦截不发（不占额度）；
+ *       否则按剩余被动回复额度 planBubbles 拆成至多 3 条依次发
+ *       （段间 650ms；保留 1 次额度给后续消息/意外；键盘消息、短句、代码块、表格不拆）。
+ *
+ * 为什么分条要算额度：QQ 单条私聊消息的被动回复硬上限 4 次（平台侧，去不掉）。
+ * 2026-12-26 洪思奇那条最终回答被拒就是 4 次被 typing 心跳+工具报错耗尽；typing 另由
+ * dsh-qq-access/patch-qqbot-typing.mjs 摘掉。这里 ReplyLimiter 仍是 4（对齐平台），
+ * 每条分条都走 resolveReplyTarget 记一次限额、带同一个 msg_id 的被动回复。
  *
  * 幂等：已打过就跳过；找不到锚点就停手不写；首次打之前存 .bak-outbound-guard。
  * 用法：
@@ -31,6 +39,7 @@ export const TARGET = path.join(PROFILE_DIR, 'node_modules', '@tencent-connect',
 export const BACKUP = `${TARGET}.bak-outbound-guard`
 const IMPORT_ANCHOR = "import { QQBot } from '@tencent-connect/qqbot-nodejs';"
 const IMPORT_LINE = "import { guardOutgoing } from 'dsh-soda-outbound-guard/guard.js'; /* dsh-outbound-guard */"
+const BUBBLES_IMPORT = "import { planBubbles, isToolFailureNotice } from 'dsh-soda-outbound-guard/bubbles.js'; /* dsh-outbound-guard-bubbles */"
 const SEND_ANCHOR = [
   '        sendMarkdown: (target, content, opts) => sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), content, opts),',
   '        openStream: (target) => bot.openStream({',
@@ -42,10 +51,28 @@ const SEND_ANCHOR = [
   '        }),',
 ].join('\n')
 const SEND_PATCHED = [
-  '        /* dsh-outbound-guard */ sendMarkdown: (target, content, opts) => {',
+  '        /* dsh-outbound-guard */ sendMarkdown: async (target, content, opts) => {',
   "            const g = guardOutgoing(content, { channel: 'qq' });",
-  '            if (g.blocked) return Promise.resolve();',
-  '            return sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), g.text, opts);',
+  '            if (g.blocked) return;',
+  '            if (isToolFailureNotice(g.text)) return; // 工具报错提示不发 QQ、不占被动回复额度',
+  '            /* dsh-outbound-guard-bubbles */',
+  '            let parts = [g.text];',
+  '            try {',
+  '                const mid = target && target.msgId;',
+  '                const hasKeyboard = !!(opts && opts.keyboard);',
+  "                if (mid && !hasKeyboard && typeof g.text === 'string') {",
+  '                    const st = replyLimiter.checkLimit(mid);',
+  '                    if (st && st.allowed) {',
+  '                        const remaining = typeof st.remaining === "number" ? st.remaining : replyLimiter.limit;',
+  '                        const allowance = Math.min(4, remaining - 1);',
+  '                        if (allowance >= 2) parts = planBubbles(g.text, allowance);',
+  '                    }',
+  '                }',
+  '            } catch {}',
+  '            for (let i = 0; i < parts.length; i++) {',
+  '                await sendResolvedMarkdown(bot, resolveReplyTarget(target, replyLimiter, true), parts[i], opts);',
+  '                if (i < parts.length - 1) await new Promise((r) => setTimeout(r, 650));',
+  '            }',
   '        },',
   '        /* dsh-outbound-guard-stream */ openStream: (target) => {',
   '            const stream = bot.openStream({',
@@ -83,8 +110,12 @@ function isPatched(text) {
   // 2026-12-17 加固：光有 MARK（import 行）+ guardOutgoing 字样不够 ——
   // wrapper 丢了也会被当成已打。分别核对 import 行和 sendMarkdown 包装体。
   return text.includes(IMPORT_LINE)
+    && text.includes(BUBBLES_IMPORT)
     && text.includes("const g = guardOutgoing(content, { channel: 'qq' });")
-    && text.includes('if (g.blocked) return Promise.resolve();')
+    && text.includes('if (g.blocked) return;')
+    && text.includes('if (isToolFailureNotice(g.text)) return;')
+    && text.includes('planBubbles(g.text, allowance)')
+    && text.includes('setTimeout(r, 650)')
     && text.includes('/* dsh-outbound-guard-stream */')
     && text.includes('/* dsh-outbound-guard-media */')
 }
@@ -96,7 +127,7 @@ export function applyTransform(text) {
   if (!text.includes(IMPORT_ANCHOR)) throw new Error('找不到 import 锚点（qqbot 版本变了？）')
   if (!text.includes(SEND_ANCHOR)) throw new Error('找不到 sendMarkdown 锚点（qqbot 版本变了？）')
   if (!text.includes(MEDIA_ANCHOR)) throw new Error('找不到 mediaSender.sendFile 锚点（qqbot 版本变了？）')
-  let out = text.replace(IMPORT_ANCHOR, `${IMPORT_LINE}\n${IMPORT_ANCHOR}`)
+  let out = text.replace(IMPORT_ANCHOR, `${IMPORT_LINE}\n${BUBBLES_IMPORT}\n${IMPORT_ANCHOR}`)
   out = out.replace(SEND_ANCHOR, SEND_PATCHED)
   out = out.replace(MEDIA_ANCHOR, MEDIA_PATCHED)
   return out
@@ -129,10 +160,10 @@ const live = fs.readFileSync(TARGET, 'utf8')
 
 if (args[0] === '--check') {
   if (isPatched(live)) {
-    console.log('✅ qqbot 出站硬闸补丁已打')
+    console.log('✅ qqbot 出站硬闸补丁已打（含分条回复）')
     process.exit(0)
   }
-  console.log('❌ qqbot 出站硬闸补丁没打（或已被升级冲掉）')
+  console.log('❌ qqbot 出站硬闸补丁没打 / 还是旧版（或已被升级冲掉）')
   process.exit(1)
 }
 
@@ -148,18 +179,32 @@ if (args[0] === '--revert') {
 
 // 默认：打补丁
 try {
-  const out = applyTransform(live)
+  // 2026-12-26：线上若是旧版 guard 补丁（无分条），先回退到原始备份再打新版
+  let base = live
+  let upgrading = false
+  if (!isPatched(live) && live.includes(MARK)) {
+    if (!fs.existsSync(BACKUP)) throw new Error('线上是旧版补丁，但找不到原始备份：' + BACKUP)
+    const bak = fs.readFileSync(BACKUP, 'utf8')
+    if (bak.includes(MARK)) throw new Error('备份本身已是补丁版，没法升级；请人工检查')
+    base = bak
+    upgrading = true
+  }
+  const out = applyTransform(base)
   if (out === null) {
     console.log('已经打过（幂等跳过）')
     process.exit(0)
   }
   // 2026-12-17 修：每次补丁前都刷新备份为「当前未补丁原文」；旧备份留一份 .old-<ts>
-  if (fs.existsSync(BACKUP)) {
+  // 2026-12-26：从旧版升级时 BACKUP 就是原始未补丁原文，保持不动
+  if (upgrading) {
+    fs.copyFileSync(TARGET, `${TARGET}.old-guard-${Date.now()}`)
+  } else if (fs.existsSync(BACKUP)) {
     try {
       if (fs.readFileSync(BACKUP, 'utf8') !== live) fs.copyFileSync(BACKUP, `${BACKUP}.old-${Date.now()}`)
     } catch {}
+    fs.copyFileSync(TARGET, BACKUP)
   }
-  fs.copyFileSync(TARGET, BACKUP)
+  if (!upgrading && !fs.existsSync(BACKUP)) fs.copyFileSync(TARGET, BACKUP)
   fs.writeFileSync(TARGET, out, 'utf8')
   const chk = spawnSync(process.execPath, ['--check', TARGET], { encoding: 'utf8' })
   if (chk.status !== 0) {
@@ -169,7 +214,7 @@ try {
     console.error((chk.stderr || '').slice(0, 500))
     process.exit(1)
   }
-  console.log('✅ 已给 qqbot sender.sendMarkdown 包上 guardOutgoing')
+  console.log(`✅ 已给 qqbot sender.sendMarkdown 包上 guardOutgoing${upgrading ? '（从旧版 guard 升级到 v2 分条版）' : ''}`)
   console.log(`   备份：${BACKUP}`)
   console.log('   ⚠️ 重启/重载 qqbot 后生效；qqbot 升级会冲掉（patch-audit 会报）')
 } catch (e) {

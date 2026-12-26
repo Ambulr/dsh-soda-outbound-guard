@@ -71,6 +71,16 @@ node test.mjs
 - [dsh-soda-price-radar](https://github.com/Ambulr/dsh-soda-price-radar) — 多平台比价
 - [dsh-soda-authoring](https://github.com/Ambulr/dsh-soda-authoring) — 插件 / skill 制作手册
 
+## 1.2.0 起：分条回复（bubbles.js）
+
+QQ 单条私聊消息的被动回复平台硬上限是 4 次。`planBubbles(text, budget)` 是纯函数：按空行自然段把一条助手回复拆成几条消息——短于 80 字、代码块、GFM 表格、单段、工具报错不拆；段数超预算时合并最短相邻段并保持顺序；最多 4 条。
+
+打在 qqbot `sender.sendMarkdown` 的补丁会先整段过闸，再按 `replyLimiter.checkLimit(msgId).remaining` 算剩余额度：`allowance = min(4, remaining - 1)`（给后续消息留 1 次余量），`allowance >= 2` 才拆；每条带同一个 `msg_id` 各记一次限额，段间等 650ms。键盘消息不拆。本地限额仍是 4，因为那是平台上限（同 msg_id 第 5 次会被 QQ 400 拒绝），删掉本地限额只会多一次失败请求。单测：`node test-bubbles.mjs`。
+
+### 1.3.0 起：拦截工具报错提示
+
+qqbot 自动生成的「❌ 工具 … 执行失败」提示（`tool-presenter.js` 错误分支）也占同一条私聊消息的 4 次被动回复额度，却只是噪音。`isToolFailureNotice(text)` 只认这个固定前缀（`trimStart` 后以 ❌ 工具 `<name>` 执行失败 开头、后接换行或结尾）；补丁在整段过闸之后、分条之前判它——命中直接 return，不调 QQ API、不计入 ReplyLimiter，错误本身仍留在会话日志和桌面端。普通聊天里说「工具执行失败」不会被误拦。
+
 ## 许可
 
 MIT
